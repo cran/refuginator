@@ -1,0 +1,11 @@
+bibentry(
+  bibtype = "Article",
+  title = "Geohistorical data reveal an ice age refugium with implications for modern conservation",
+  author = "Nathaniel E. D. Morley and Chris L. Schneider and James F. Cahill and Corwin Sullivan and Lindsey Leighton",
+  journal = "Communications Earth & Environment",
+  year = "2026",
+  volume = 7,
+  #number = ,
+  pages = 704,
+  doi = "10.1038/s43247-026-03563-3"
+)
