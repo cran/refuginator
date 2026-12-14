@@ -158,7 +158,7 @@ app_server <- function(input, output, session) {
   
 
   
-## Insert REGIONAL ANALYSIS tab ------------------------------------------------
+## Insert SITE MAP, REGIONAL and SPATIAL ANALYSIS tab --------------------------
   
   # Default to being absent
   tab_inserted <- shiny::reactiveVal(FALSE)
@@ -168,8 +168,10 @@ app_server <- function(input, output, session) {
   shiny::observeEvent(input$analyze_btn, {
     if (!tab_inserted()) {
       
-      # Use UI template in InsertRegionalAnalysis.R
-      insertRegionalAnalysis()
+      # Use UI templates in InsertUIElements.R
+      insertSpatialAnalysis()
+      insertTemporalAnalysis()
+      insertSiteMap()
       tab_inserted(TRUE)
       }
     
@@ -218,7 +220,20 @@ app_server <- function(input, output, session) {
   
   
 
-# REGIONAL ANALYSIS ------------------------------------------------------------
+# SITE MAP ---------------------------------------------------------------------
+  
+  # Display interactive site map 
+  output$site_map <- leaflet::renderLeaflet({
+    shiny::req(rawData())
+    site_Data <- rawData()
+    
+    # Plotting function from separate siteMap.R file
+    plot_sites(site_Data)
+  })  
+  
+  
+  
+# TEMPORAL ANALYSIS ------------------------------------------------------------
   
 ## Regional Presence Plot ------------------------------------------------------
   
@@ -288,75 +303,211 @@ app_server <- function(input, output, session) {
         # Calculate realized p-value and display on ui
         result = score/nit
         output$calcResult <- shiny::renderText({
-          paste("The result of the calculation is:", result)
+          paste("Realized p-value =", result)
         })
         } 
     })
 
 
 
-## Display static animations ---------------------------------------------------
+# SPATIAL ANALYSIS -------------------------------------------------------------
   
-  # Reactive value to hold temporary path for GIF 
-  gif_path <- shiny::reactiveVal(NULL)
+  ## Display interactive animations --------------------------------------------
+  
+  ### Logistic backend ---------------------------------------------------------
+  
+  # Create a temporary directory for this user session
+  output_dir <- base::tempfile("heatmap_")
+  base::dir.create(output_dir, recursive = TRUE)
   
   
-  # Generate animation upon pressing "Analyze" button
-  shiny::observeEvent(input$analyze_btn, {
+  # Remove temporary files when the session ends
+  session$onSessionEnded(function() {
+    base::unlink(output_dir, recursive = TRUE)
+  })
+  
+  
+  # Generate all frames and store their associated time bins
+  frame_data <- shiny::reactive({
     
-    # Download notification
-    rendering_notification <- shiny::showNotification("Your animation is rendering. This may take a minute.", 
-                                              type = "message", duration = NULL,
-                                              closeButton = FALSE)
+    # Show notification while frames are rendering
+    render_notification <- shiny::showNotification(
+      "Processing data. This may take a minute.",
+      type = "message",
+      duration = NULL,
+      closeButton = FALSE
+    )
     
-    # Remove notification upon completion
+    
+    # Ensure notification is removed, even if rendering fails
     on.exit({
-      shiny::removeNotification(rendering_notification)
+      shiny::removeNotification(render_notification)
     })
     
-    # Define necessary inputs
-    shiny::req(expandedBBoxsfc())
+    
+    # Initialize variables
     map_data <- mapData()
     expanded_bbox <- expandedBBox()
     expanded_bbox_sfc <- expandedBBoxsfc()
     
-    # Sort time bins
+    # Convert time to numeric
     map_data <- map_data %>%
-      dplyr::mutate(time = as.numeric(as.character(.data$time)))
-    timebins <- sort(unique(map_data$time))
+      dplyr::mutate(
+        time = as.numeric(as.character(.data$time))
+      )
     
-    # Create static heatmap animation using StaticHeatmaps.R
-    map_with_animation <- staticHeatmap(map_data, expanded_bbox, expanded_bbox_sfc, countries, timebins)
+    # Sort time bins in reverse chronological order
+    timebins <- sort(
+      unique(map_data$time),
+      decreasing = TRUE
+    )
     
-    # Create temporary filepath for GIF
-    temp_gif <- tempfile(fileext = ".gif")
+    # Generate frames using custom function in InteractiveHeatmaps.R file
+    frame_files <- renderHeatmapFrames(
+      map_data = map_data,
+      expanded_bbox = expanded_bbox,
+      expanded_bbox_sfc = expanded_bbox_sfc,
+      countries = countries,
+      timebins = timebins,
+      output_dir = output_dir
+    )
     
-    # Save animation as GIF
-    num_years <- length(timebins)
-    gganimate::anim_save(temp_gif, animation = gganimate::animate(map_with_animation,
-                                                                  nframes = num_years,
-                                                                  fps = 1.5,
-                                                                  width = 1600,
-                                                                  height = 1200,
-                                                                  res = 150))
-    
-    # Update reactive value with temporary filepath for GIF
-    gif_path(temp_gif)
+    # Return both frames and time bins
+    return(list(
+      files = frame_files,
+      timebins = timebins
+    ))
   })
-
   
-  # Display GIF
-  output$static_animation <- shiny::renderImage({
+  
+  
+  ### Interactivity backend ----------------------------------------------------
+  
+  # Track the current frame
+  current_frame <- shiny::reactiveVal(1)
+  
+  # Track whether the animation is playing
+  playing <- shiny::reactiveVal(FALSE)
+  
+  
+  # Update slider when frames are generated
+  output$time_slider <- shiny::renderUI({
     
-    # Only display after animation rendered
-    shiny::req(gif_path)
+    # Initialize data
+    shiny::req(frame_data())
+    n_frames <- length(frame_data()$files)
     
-    # Image specs
+    # Create slider with appropriate length
+    shiny::sliderInput(
+      inputId = "time_bin",
+      label = "Time bin",
+      min = 1,
+      max = n_frames,
+      value = 1,
+      step = 1,
+      width = "100%"
+    )
+  })
+  
+  
+  # Start slider paused at frame 1
+  shiny::observeEvent(frame_data(), {
+    current_frame(1)
+    playing(FALSE)
+  }, ignoreInit = FALSE)
+  
+  
+  # Respond to changes in the time slider
+  shiny::observeEvent(input$time_bin, {
+    current_frame(as.integer(input$time_bin))
+  }, ignoreInit = TRUE)
+  
+  
+  # Reactive play/pause button
+  shiny::observeEvent(input$play_pause, {
+    playing(!playing())
+  })
+  
+  
+  # Dynamically change the button label between Play and Pause
+  output$heatmap_controls <- shiny::renderUI({
+    shiny::actionButton(
+      inputId = "play_pause",
+      label = if (playing()) "Pause" else "Play",
+      icon = if (playing()) {
+        shiny::icon("pause")
+      } else {
+        shiny::icon("play")
+      }
+    )
+  })
+  
+  
+  # Set animation speed to 750 milliseconds per frame
+  timer <- shiny::reactiveTimer(
+    intervalMs = 750,
+    session = session
+  )
+  
+  
+  
+  ### Visual output ------------------------------------------------------------
+  
+  # Advance the animation when playing
+  shiny::observe({
+    
+    # Wait for the timer to invalidate
+    timer()
+    
+    # Only advance if animation is playing
+    if (!playing()) {
+      return()
+    }
+    
+    # Read reactive values without creating additional dependencies
+    n_frames <- length(shiny::isolate(frame_data()$files))
+    current <- shiny::isolate(current_frame())
+    next_frame <- current + 1
+    
+    if (next_frame > n_frames) {
+      
+      # Stop animation at the last frame
+      current_frame(n_frames)
+      playing(FALSE)
+      
+    } else {
+      
+      # Advance exactly one frame
+      current_frame(next_frame)
+      
+      # Synchronize slider with animation
+      shiny::updateSliderInput(
+        session = session,
+        inputId = "time_bin",
+        value = next_frame
+      )
+    }
+  })
+  
+  
+  # Display the current frame
+  output$heatmap_animation <- shiny::renderImage({
+    frames <- frame_data()
+    files <- frames$files
+    timebins <- frames$timebins
+    
+    shiny::req(length(files) > 0)
+    shiny::req(
+      current_frame() >= 1,
+      current_frame() <= length(files)
+    )
+    
     list(
-      src = gif_path(),
-      contentType = 'image/gif',
-      width = 500,
-      height = 400
+      src = files[current_frame()],
+      contentType = "image/png",
+      width = 100,
+      height = 80,
+      alt = paste("Heatmap for time bin", timebins[current_frame()])
     )
   }, deleteFile = FALSE)
   
@@ -406,6 +557,87 @@ app_server <- function(input, output, session) {
                                                                 height = 1200,
                                                                 res = 150))
     })
+  
+  
+  
+  ## Spatial Monte Carlo -------------------------------------------------------
+  
+  # Calculate spatial Monte Carlo test upon pressing button
+  shiny::observeEvent(input$calcSpatial, {
+    
+    # Check all fields are filled out
+    if (is.na(input$startRefugium) ||
+        is.na(input$endRefugium) ||
+        is.na(input$nitRefugium) ||
+        is.na(input$localityRefugium)) {
+      
+      # If not, show a modal dialog if any input is missing
+      shiny::showModal(shiny::modalDialog(
+        title = "Input Error",
+        "Please fill out all fields before proceeding.",
+        easyClose = TRUE,
+        footer = NULL))
+      
+      # Perform Monte Carlo test if all elements present
+    } else {
+      
+      # Define user inputs
+      start = input$startRefugium
+      end = input$endRefugium
+      nit = input$nitRefugium
+      refugium = input$localityRefugium
+      rawData = rawData()
+      
+      # Remove duplicates (keep first occurrence in dataframe)
+      rawData <- dplyr::distinct(rawData, .data$sitename, .keep_all = TRUE)
+      
+      # Custom function to interpolate presences and absences in missing data from MonteCarlo.R
+      corrected.Presence <- correctPresence(data = rawData)
+      
+      # Isolate coordinates for distances
+      coordinates <- base::as.matrix(cbind(rawData$long, rawData$lat))
+      
+      # Find distances between each locality
+      distances <- raster::pointDistance(p1 = coordinates,
+                                         p2 = coordinates,
+                                         lonlat = TRUE,
+                                         allpairs = TRUE) %>%
+        base::as.data.frame() %>%
+        dplyr::rename_with(~ rawData$sitename) %>%
+        dplyr::mutate(rawData$sitename, .before = base::as.character(rawData$sitename[1])) %>%
+        (\(x) tidyr::pivot_longer(x, cols = 2:base::ncol(x)))() %>%
+        dplyr::rename(Site_1 = "rawData$sitename",
+                      Site_2 = .data$name,
+                      Distance = .data$value)
+      
+      # Cutom function for finding average rank distance between refugium and newly colonized localities in MonteCarlo.R
+      distance_travelled <- findRankDistance(start = start, 
+                                             end = end, 
+                                             refugium = refugium,
+                                             distances = distances, 
+                                             corrected.Presence = corrected.Presence,
+                                             rawData = rawData)
+     
+      # Calculate correlation for observed data
+      result <- stats::cor.test(distance_travelled$Age, distance_travelled$Distance, method = "spearman", exact = FALSE)
+      
+      # Show result from correlation
+      output$correlationResult <- shiny::renderText({
+        paste("Actual Spearman's rho =", round(result$estimate, digits = 2))
+      })
+      
+      # Calculate Monte Carlo for significance of correlation of expansion from MonteCarlo.R
+      spatialResult <- spatialMonteCarlo(distance_travelled = distance_travelled, 
+                                         result = result, 
+                                         nit = nit, 
+                                         rawData = rawData)
+      
+      # Calculate realized p-value and display on ui
+      output$spatialResult <- shiny::renderText({
+        paste("Realized p-value =", spatialResult)
+      })
+    } 
+  })
   
   
   
